@@ -1,0 +1,63 @@
+name: Розклад занять (оновлення для віджета)
+
+# Розклад з'являється на сайті в будні близько 12:00 за Києвом.
+# Перевіряємо кожні 20 хв з 11:00 до 16:40 (за Києвом) у будні + двічі на добу про всяк випадок.
+# Час у cron - UTC (Київ = UTC+2 взимку, UTC+3 влітку).
+on:
+  schedule:
+    - cron: "*/20 9-13 * * 1-5"
+    - cron: "7 5,17 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "schedule/parse_schedule.py"
+      - ".github/workflows/schedule.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: schedule-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Встановити pdfplumber
+        run: pip install pdfplumber==0.11.*
+
+      - name: Завантажити та розібрати розклад
+        run: python schedule/parse_schedule.py "$RUNNER_TEMP/schedule.json"
+
+      - name: Опублікувати у гілку schedule-data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch --depth=1 origin schedule-data; then
+            git worktree add -B schedule-data "$RUNNER_TEMP/data" FETCH_HEAD
+          else
+            git worktree add --orphan -b schedule-data "$RUNNER_TEMP/data"
+          fi
+          cd "$RUNNER_TEMP/data"
+          # Не комітимо, якщо змінився лише час оновлення
+          if [ -f schedule.json ] && python - "$RUNNER_TEMP/schedule.json" schedule.json <<'EOF'
+          import json, sys
+          a, b = (json.load(open(p, encoding="utf-8")) for p in sys.argv[1:])
+          sys.exit(0 if a["days"] == b["days"] else 1)
+          EOF
+          then
+            echo "Розклад не змінився"
+            exit 0
+          fi
+          cp "$RUNNER_TEMP/schedule.json" schedule.json
+          git add schedule.json
+          git commit -q -m "Розклад: $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push origin schedule-data
